@@ -1378,6 +1378,23 @@ function pendingRuntimeRequestSummary(
   };
 }
 
+function isLowPriorityPendingRequestKind(
+  kind: OrchestrationV2PendingRuntimeRequestSummary["kind"],
+): boolean {
+  return kind === "auth_refresh" || kind === "dynamic_tool_call";
+}
+
+function pendingRuntimeRequestPriority(
+  request: Pick<
+    OrchestrationV2ThreadProjection["runtimeRequests"][number],
+    "kind" | "responseCapability"
+  >,
+): number {
+  if (isLowPriorityPendingRequestKind(request.kind)) return 3;
+  if (request.responseCapability.type === "message") return 2;
+  return request.kind === "user_input" ? 1 : 0;
+}
+
 function secretRequestAsPendingInput(
   item: OrchestrationV2TurnItem | null,
 ): OrchestrationV2PendingRuntimeRequestSummary | null {
@@ -1431,10 +1448,16 @@ export function threadShellFromProjection(
       .filter((request) => request.status === "pending")
       .toSorted(
         (left, right) =>
-          DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
+          pendingRuntimeRequestPriority(left) - pendingRuntimeRequestPriority(right) ||
+          DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt) ||
+          (left.id === right.id ? 0 : left.id < right.id ? 1 : -1),
       )[0] ?? null,
   );
-  if (pendingRuntimeRequest === null || pendingRuntimeRequest.blocking === false) {
+  if (
+    pendingRuntimeRequest === null ||
+    pendingRuntimeRequest.blocking === false ||
+    isLowPriorityPendingRequestKind(pendingRuntimeRequest.kind)
+  ) {
     pendingRuntimeRequest =
       secretRequestAsPendingInput(
         projection.turnItems
@@ -5845,7 +5868,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 FROM orchestration_v2_projection_runtime_requests request
                 WHERE request.thread_id = t.thread_id
                   AND request.status = 'pending'
-                ORDER BY request.created_at DESC, request.runtime_request_id DESC
+                ORDER BY
+                  CASE
+                    WHEN request.kind IN ('auth_refresh', 'dynamic_tool_call') THEN 3
+                    WHEN json_extract(request.payload_json, '$.responseCapability.type') = 'message' THEN 2
+                    WHEN request.kind = 'user_input' THEN 1
+                    ELSE 0
+                  END ASC,
+                  request.created_at DESC,
+                  request.runtime_request_id DESC
                 LIMIT 1
               ) AS pending_request_payload_json,
               (
@@ -6349,7 +6380,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               )
             : null;
         if (
-          (pendingRuntimeRequest === null || pendingRuntimeRequest.blocking === false) &&
+          (pendingRuntimeRequest === null ||
+            pendingRuntimeRequest.blocking === false ||
+            isLowPriorityPendingRequestKind(pendingRuntimeRequest.kind)) &&
           waitingCards.length > 0
         ) {
           pendingRuntimeRequest =
