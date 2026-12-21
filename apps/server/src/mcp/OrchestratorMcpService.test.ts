@@ -206,6 +206,110 @@ describe("OrchestratorMcpService", () => {
     }),
   );
 
+  it.effect(
+    "reports a follow-up delegated task as waiting_for_children while nested work runs",
+    () =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:mcp-followup-wait-parent");
+        const childThreadId = ThreadId.make("thread:mcp-followup-wait-child");
+        const followupRunId = RunId.make("run:mcp-followup-wait-child");
+        const taskId = NodeId.make("node:mcp-followup-wait-task");
+        const dispatched = yield* Ref.make(0);
+        const parentProjection = {
+          thread: { id: parentThreadId },
+          runs: [],
+          contextTransfers: [],
+          subagents: [
+            {
+              id: taskId,
+              threadId: parentThreadId,
+              origin: "app_owned",
+              childThreadId,
+              driver: "codex",
+              model: "gpt-5.6-terra",
+              status: "running",
+              result: null,
+              completionDelivery: { state: "pending" },
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const childProjection = {
+          thread: { id: childThreadId, title: "Child" },
+          runs: [
+            {
+              id: RunId.make("run:mcp-followup-initial"),
+              ordinal: 1,
+              status: "completed",
+              startedAt: DateTime.makeUnsafe("2026-10-03T10:00:00Z"),
+              completedAt: DateTime.makeUnsafe("2026-10-03T10:05:00Z"),
+            },
+            {
+              id: followupRunId,
+              ordinal: 2,
+              status: "completed",
+              delegatedTaskId: taskId,
+              startedAt: DateTime.makeUnsafe("2026-10-03T10:06:00Z"),
+              completedAt: DateTime.makeUnsafe("2026-10-03T10:08:00Z"),
+            },
+          ],
+          contextTransfers: [],
+          messages: [],
+          subagents: [
+            {
+              id: NodeId.make("node:mcp-followup-grandchild"),
+              runId: followupRunId,
+              status: "running",
+            },
+          ],
+          providerThreads: [],
+          runtimeRequests: [],
+          turnItems: [],
+          nodes: [],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const layerDependencies = Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadRecords: (threadId) =>
+              Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            dispatch: () =>
+              Ref.update(dispatched, (count) => count + 1).pipe(Effect.as({} as never)),
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([]),
+          }),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:mcp-followup-wait"),
+          requestNamespace: "provider-session:mcp-followup-wait",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:mcp-followup-wait",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const pending = yield* service.taskStatus(scope, taskId);
+          assert.equal(pending.status, "running");
+          assert.equal(pending.workState, "waiting_for_children");
+          assert.isNull(pending.summary);
+          assert.equal(pending.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
+          assert.equal(yield* Ref.get(dispatched), 0);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      }),
+  );
+
   it.effect("reports a restart-cut child as working until its continuation settles", () =>
     Effect.gen(function* () {
       const parentThreadId = ThreadId.make("thread:mcp-restart-parent");

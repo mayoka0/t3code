@@ -221,18 +221,28 @@ export function subagentResultForRun(
   };
 }
 
-export function delegatedTaskProgress(projection: {
-  readonly runs: OrchestrationV2ThreadProjection["runs"];
-  readonly messages: ReadonlyArray<
-    Pick<OrchestrationV2ConversationMessage, "runId" | "notification">
-  >;
-  readonly subagents: ReadonlyArray<
-    Pick<OrchestrationV2ThreadProjection["subagents"][number], "status" | "completionDelivery">
-  >;
-  readonly providerThreads: ReadonlyArray<
-    Pick<OrchestrationV2ThreadProjection["providerThreads"][number], "pendingBackgroundTasks">
-  >;
-}) {
+export function delegatedTaskProgress(
+  projection: {
+    readonly runs: OrchestrationV2ThreadProjection["runs"];
+    readonly messages: ReadonlyArray<
+      Pick<OrchestrationV2ConversationMessage, "runId" | "notification">
+    >;
+    readonly subagents: ReadonlyArray<
+      Pick<
+        OrchestrationV2ThreadProjection["subagents"][number],
+        "status" | "completionDelivery"
+      > & {
+        readonly runId?: OrchestrationV2Run["id"] | null;
+      }
+    >;
+    readonly providerThreads: ReadonlyArray<
+      Pick<OrchestrationV2ThreadProjection["providerThreads"][number], "pendingBackgroundTasks"> & {
+        readonly id?: ProviderThreadId;
+      }
+    >;
+  },
+  taskId?: NodeId,
+) {
   const terminal = (status: string) =>
     ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(status);
   const monitorRuns = new Set(
@@ -240,26 +250,62 @@ export function delegatedTaskProgress(projection: {
       .filter((message) => message.notification?.source.kind === "monitor")
       .map((message) => message.runId),
   );
-  const workRuns = projection.runs.filter(
+  const allWorkRuns = projection.runs.filter(
     (run) => !monitorRuns.has(run.id) && run.status !== "rolled_back",
   );
+  const workRuns =
+    taskId === undefined
+      ? allWorkRuns
+      : allWorkRuns.filter((run) => run.delegatedTaskId === taskId);
   const active = workRuns.some(
     (run) => !terminal(run.status) && !(run.status === "queued" && run.queueHeld === true),
   );
+  const isOpenSubagent = (
+    task: Pick<
+      OrchestrationV2ThreadProjection["subagents"][number],
+      "status" | "completionDelivery"
+    >,
+  ) =>
+    isOrchestrationV2WorkActive(task.status) ||
+    // Publishing a child's result precedes scheduling its parent's wake.
+    // The parent still owes that follow-up even between those transactions.
+    (task.status !== "idle" &&
+      (task.completionDelivery?.state === "pending" ||
+        task.completionDelivery?.state === "claimed"));
+  const taskRunIds = taskId === undefined ? null : new Set(workRuns.map((run) => run.id));
+  const latestExecutedForProviderThread = (providerThreadId: ProviderThreadId | undefined) =>
+    allWorkRuns
+      .filter(
+        (run) =>
+          run.status !== "queued" &&
+          !(run.status === "cancelled" && run.startedAt === null) &&
+          (providerThreadId === undefined || run.providerThreadId === providerThreadId),
+      )
+      .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
   const children =
-    projection.subagents.some(
-      (task) =>
-        isOrchestrationV2WorkActive(task.status) ||
-        // Publishing a child's result precedes scheduling its parent's wake.
-        // The parent still owes that follow-up even between those transactions.
-        (task.status !== "idle" &&
-          (task.completionDelivery?.state === "pending" ||
-            task.completionDelivery?.state === "claimed")),
-    ) ||
-    projection.providerThreads.some((thread) => (thread.pendingBackgroundTasks?.length ?? 0) > 0);
-  const resultRun = workRuns
-    .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
+    taskRunIds === null
+      ? projection.subagents.some(isOpenSubagent) ||
+        projection.providerThreads.some(
+          (thread) => (thread.pendingBackgroundTasks?.length ?? 0) > 0,
+        )
+      : projection.subagents.some(
+          (task) => isOpenSubagent(task) && task.runId != null && taskRunIds.has(task.runId),
+        ) ||
+        projection.providerThreads.some((thread) => {
+          if ((thread.pendingBackgroundTasks?.length ?? 0) === 0) return false;
+          const latest = latestExecutedForProviderThread(thread.id);
+          return latest !== undefined && taskRunIds.has(latest.id);
+        });
+  const startedTerminal = workRuns
+    .filter((run) => terminal(run.status) && (run.startedAt != null || run.ordinal === 1))
     .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
+  const resultRun =
+    startedTerminal ??
+    (taskId === undefined
+      ? undefined
+      : workRuns
+          .filter((run) => terminal(run.status))
+          .toSorted((a, b) => b.ordinal - a.ordinal)[0]);
   return {
     state:
       active || resultRun === undefined

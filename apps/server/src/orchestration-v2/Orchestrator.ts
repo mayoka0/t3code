@@ -5177,9 +5177,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection = applyToProjection(projection, event);
     }
 
-    const continuedTaskId = projection.runs.find(
-      (run) => run.id === command.restartContinuationOfRunId,
-    )?.delegatedTaskId;
+    const continuedTaskId = yield* Effect.gen(function* () {
+      if (command.restartContinuationOfRunId !== undefined) {
+        return projection.runs.find((run) => run.id === command.restartContinuationOfRunId)
+          ?.delegatedTaskId;
+      }
+      if (command.delegatedCompletion !== undefined) {
+        return projection.runs.find((run) => run.id === command.delegatedCompletion?.parentRunId)
+          ?.delegatedTaskId;
+      }
+      if (
+        projection.thread.lineage.relationshipToParent !== "subagent" ||
+        projection.thread.lineage.parentThreadId === null
+      ) {
+        return undefined;
+      }
+      const candidateTaskId =
+        command.notification?.source.kind === "delegated_task"
+          ? (() => {
+              const notifiedTaskId = command.notification.source.taskIds[0];
+              const subagent =
+                notifiedTaskId === undefined
+                  ? undefined
+                  : projection.subagents.find((candidate) => candidate.id === notifiedTaskId);
+              return subagent?.runId == null
+                ? undefined
+                : projection.runs.find((run) => run.id === subagent.runId)?.delegatedTaskId;
+            })()
+          : command.notification?.source.kind === "background_task"
+            ? latestExecutedRun(projection.runs)?.delegatedTaskId
+            : undefined;
+      if (candidateTaskId === undefined) return undefined;
+      const parent = yield* projectionStore
+        .getThreadRecords(projection.thread.lineage.parentThreadId, ["subagents"], {
+          subagentIds: [candidateTaskId],
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+      return parent?.subagents.find(
+        (candidate) =>
+          candidate.id === candidateTaskId &&
+          candidate.origin === "app_owned" &&
+          candidate.result === null,
+      )?.id;
+    });
 
     if (projection.thread.settledOverride !== null) {
       const now = yield* DateTime.now;
@@ -11812,6 +11852,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly settledContinuationOf?: RunId;
         readonly syncRunId?: RunId;
         readonly task: OrchestrationV2Subagent;
+        readonly taskProgress: ReturnType<typeof delegatedTaskProgress>;
         readonly resultRun?: OrchestrationV2Run;
       },
     ) {
@@ -11830,10 +11871,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? options.task.id === forkedFrom.nodeId
             ? options.resultRun
             : undefined
-          : taskRuns.toSorted((a, b) => b.ordinal - a.ordinal)[0];
+          : options.taskProgress.state === "result_available"
+            ? options.resultRun
+            : taskRuns.toSorted((a, b) => b.ordinal - a.ordinal)[0];
       if (childRun === undefined) return;
       const outcome = runOutcome(childRun);
-      const terminalStatus = delegatedTaskTerminalStatus(outcome);
+      const terminalStatus =
+        taskRuns.length > 0 && options.taskProgress.state !== "result_available"
+          ? null
+          : delegatedTaskTerminalStatus(outcome);
       if (terminalStatus === null) {
         if (childRun.delegatedTaskId === undefined || childRun.id !== options.syncRunId) return;
         const task = options.task;
@@ -12127,8 +12173,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         task.origin !== "app_owned" ||
         task.childThreadId !== childThreadId ||
-        (task.id === childControls.thread.forkedFrom.nodeId &&
-          progress.state !== "result_available") ||
         (task.result !== null &&
           parent.contextTransfers.some(
             (transfer) =>
@@ -12136,10 +12180,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ))
       )
         continue;
+      const hasTaskRuns = childControls.runs.some((run) => run.delegatedTaskId === task.id);
+      const taskProgress = hasTaskRuns ? delegatedTaskProgress(childControls, task.id) : progress;
+      if (
+        !hasTaskRuns &&
+        task.id === childControls.thread.forkedFrom.nodeId &&
+        taskProgress.state !== "result_available"
+      )
+        continue;
       yield* finalizeAppOwnedSubagentTask(childControls, {
         ...options,
         task,
-        ...(progress.resultRun === undefined ? {} : { resultRun: progress.resultRun }),
+        taskProgress,
+        ...(taskProgress.resultRun === undefined ? {} : { resultRun: taskProgress.resultRun }),
       });
     }
 
@@ -13281,16 +13334,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ["runs", "messages", "subagents", "providerThreads", "providerTurns", "attempts"],
         { messageRoles: ["user"] },
       );
-      if (taskId !== undefined) {
-        const runs = child.runs.filter((run) => run.delegatedTaskId === taskId);
-        const run = runs.toSorted((a, b) => b.ordinal - a.ordinal)[0];
-        if (run === undefined || delegatedTaskTerminalStatus(run.status) === null) return true;
-        return yield* childAwaitsRestartContinuation(runs, run);
-      }
-      const progress = delegatedTaskProgress(child);
+      const progress = delegatedTaskProgress(child, taskId);
       if (progress.state !== "result_available") return true;
       if (progress.resultRun === undefined) return false;
-      return yield* childAwaitsRestartContinuation(child.runs, progress.resultRun);
+      const runs =
+        taskId === undefined
+          ? child.runs
+          : child.runs.filter((run) => run.delegatedTaskId === taskId);
+      return yield* childAwaitsRestartContinuation(runs, progress.resultRun);
     },
     (effect, childThreadId, _taskId?) =>
       effect.pipe(
