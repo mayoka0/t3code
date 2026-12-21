@@ -3267,6 +3267,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return { ...thread, archivedAt: null, updatedAt: now };
         case "thread.settle": {
           const wasPinned = thread.pinnedAt != null;
+          const clearsRecoverySnooze = thread.limitRecovery?.snooze === true;
           const alreadySettled =
             thread.settledOverride === "settled" && thread.settledAt !== null && !wasPinned;
           return {
@@ -3280,8 +3281,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             activeOrderKey: null,
             snoozedUntil: null,
             snoozedAt: null,
+            ...(clearsRecoverySnooze && thread.limitRecovery != null
+              ? { limitRecovery: { ...thread.limitRecovery, snooze: false } }
+              : {}),
             updatedAt:
-              alreadySettled && thread.snoozedUntil == null && thread.snoozedAt == null
+              alreadySettled &&
+              thread.snoozedUntil == null &&
+              thread.snoozedAt == null &&
+              !clearsRecoverySnooze
                 ? thread.updatedAt
                 : now,
           };
@@ -3308,12 +3315,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         case "thread.unsnooze": {
           const alreadyAwake = thread.snoozedUntil == null;
+          const clearsRecoverySnooze = thread.limitRecovery?.snooze === true;
           return {
             ...thread,
             snoozedUntil: null,
             snoozedAt: null,
+            ...(clearsRecoverySnooze && thread.limitRecovery != null
+              ? { limitRecovery: { ...thread.limitRecovery, snooze: false } }
+              : {}),
             lastSnoozeWakeAt: alreadyAwake ? thread.lastSnoozeWakeAt : now,
-            updatedAt: alreadyAwake ? thread.updatedAt : now,
+            updatedAt: alreadyAwake && !clearsRecoverySnooze ? thread.updatedAt : now,
           };
         }
         case "thread.auto-settle.set": {
@@ -3326,7 +3337,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         case "thread.pin": {
           const alreadyPinned = thread.pinnedAt != null;
-          const promotes = thread.settledOverride === "settled" || thread.snoozedUntil != null;
+          const clearsRecoverySnooze = thread.limitRecovery?.snooze === true;
+          const promotes =
+            thread.settledOverride === "settled" ||
+            thread.snoozedUntil != null ||
+            clearsRecoverySnooze;
           return {
             ...thread,
             pinnedAt: alreadyPinned ? thread.pinnedAt : now,
@@ -3338,6 +3353,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             settledAt: thread.settledOverride === "settled" ? null : thread.settledAt,
             snoozedUntil: null,
             snoozedAt: null,
+            ...(clearsRecoverySnooze && thread.limitRecovery != null
+              ? { limitRecovery: { ...thread.limitRecovery, snooze: false } }
+              : {}),
             lastSnoozeWakeAt: thread.snoozedUntil == null ? thread.lastSnoozeWakeAt : now,
             updatedAt: alreadyPinned && !promotes ? thread.updatedAt : now,
           };
