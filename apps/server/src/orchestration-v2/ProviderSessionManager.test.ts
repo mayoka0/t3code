@@ -5,6 +5,7 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
   EnvironmentId,
   type ModelSelection,
+  NodeId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderCapabilities,
@@ -15,6 +16,8 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderSessionId,
+  ProviderTurnId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -53,6 +56,10 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import {
+  makeProviderFailure,
+  makeProviderFailureTurnItem,
+} from "@t3tools/provider-core/server/failure";
 
 const layerTestDatabase = SqlitePersistence.layerMemory;
 const layerTestStores = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
@@ -3087,6 +3094,88 @@ it.effect("ProviderSessionManagerV2 persists session-scoped runtime requests wit
 
     yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000 })));
   }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 persists late usage-limit reset patches without an active run subscriber",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-provider-session-manager-late-reset");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const resetAt = "2033-05-19T07:20:00.000Z";
+        const lateResetItem = makeProviderFailureTurnItem({
+          driver: CODEX_DRIVER,
+          threadId,
+          runId: RunId.make("run-late-reset"),
+          nodeId: NodeId.make("node-late-reset"),
+          providerThreadId: providerThread.id,
+          providerTurnId: ProviderTurnId.make("provider-turn-late-reset"),
+          itemOrdinal: 101,
+          failure: makeProviderFailure({
+            message: "Rate limit reached.",
+            code: "usageLimitExceeded",
+            class: "usage_limit",
+            resetAt,
+          }),
+          occurredAt: now,
+        });
+        const barrier = yield* makePendingRuntimeRequestEvents({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          providerThread,
+          now: DateTime.add(now, { seconds: 1 }),
+        });
+        const afterSequence = yield* eventSink.latestSequence({ threadId });
+        const barrierFiber = yield* eventSink.stream({ threadId, afterSequence }).pipe(
+          Stream.filter((stored) => stored.event.type === "runtime-request.updated"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        const adapterEvents = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+        assert.isDefined(adapterEvents);
+        // Keep another subscriber open to model a multi-thread Codex session.
+        const peerSubscription = yield* manager
+          .get(providerSessionId)
+          .pipe(Effect.flatMap((session) => Option.getOrThrow(session).subscribeEvents!));
+        yield* Queue.offerAll(adapterEvents!, [
+          { type: "turn_item.updated", driver: CODEX_DRIVER, turnItem: lateResetItem },
+          barrier.providerEvents[0]!,
+        ]);
+        yield* Fiber.join(barrierFiber);
+        yield* peerSubscription.close;
+
+        const projection = yield* projectionStore.getThreadProjection(threadId);
+        const stored = projection.turnItems.find((item) => item.id === lateResetItem.id);
+        assert.equal(stored?.type, "error");
+        if (stored?.type !== "error") return;
+        assert.equal(stored.failure.class, "usage_limit");
+        assert.equal(stored.failure.resetAt, resetAt);
+      });
+
+      yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000 })));
+    }),
 );
 
 it.effect(

@@ -4534,6 +4534,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       expectedClass: "usage_limit",
     },
     {
+      name: "late-reset-retry",
+      code: "usageLimitExceeded",
+      notification: true,
+      expectedClass: "usage_limit",
+    },
+    {
       name: "matching-details",
       code: "usageLimitExceeded",
       notification: true,
@@ -4639,7 +4645,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                       params: {
                         threadId: nativeThreadId,
                         turnId: nativeTurnId,
-                        willRetry: scenario.name === "retry",
+                        willRetry:
+                          scenario.name === "retry" || scenario.name === "late-reset-retry",
                         error: {
                           message,
                           codexErrorInfo: errorInfo,
@@ -4676,7 +4683,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 },
               },
             },
-            ...(scenario.name === "late-reset" ? [snapshot] : []),
+            ...(scenario.name === "late-reset" || scenario.name === "late-reset-retry"
+              ? [snapshot]
+              : []),
             ...(scenario.name === "deferred-reset"
               ? [
                   {
@@ -4739,7 +4748,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         if (scenario.name === "deferred-reset") assert.equal(terminal.failure.resetAt, resetAt);
         if (scenario.name === "matching-details")
           assert.equal(terminal.failure.message, "Detailed provider allowance explanation.");
-        if (scenario.name === "late-reset") {
+        if (scenario.name === "late-reset" || scenario.name === "late-reset-retry") {
           yield* Deferred.await(resetReceipt);
           const item = harness.events.find(
             (event) =>
@@ -4748,6 +4757,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               event.turnItem.failure.resetAt === resetAt,
           );
           assert.isDefined(item);
+          if (
+            scenario.name === "late-reset-retry" &&
+            item?.type === "turn_item.updated" &&
+            item.turnItem.type === "error"
+          ) {
+            assert.equal(item.turnItem.retry?.attempt, 1);
+            assert.equal(
+              DateTime.toEpochMillis(item.turnItem.startedAt!),
+              DateTime.toEpochMillis(terminal.retryStartedAt!),
+            );
+          }
         }
         if (scenario.name === "retry") assert.equal(terminal.retry?.attempt, 1);
         if (scenario.name === "chatgpt-workspace-limit") {

@@ -1557,6 +1557,105 @@ layer("ProviderEventIngestorV2", (it) => {
     }),
   );
 
+  it.effect(
+    "preserves a persisted usage-limit resetAt when turn.terminal arrives later without one",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const resetAt = "2033-05-19T07:20:00.000Z";
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const threadEvent = yield* threadCreatedEvent(now);
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+        });
+        const providerThreadId = idAllocator.derive.providerThread({
+          driver: CODEX_DRIVER,
+          nativeThreadId: "native-thread-late-reset-order",
+        });
+        const providerTurnId = idAllocator.derive.providerTurn({
+          driver: CODEX_DRIVER,
+          nativeTurnId: "native-turn-late-reset-order",
+        });
+        const runId = RunId.make("run-late-reset-order");
+        const nodeId = NodeId.make("node-late-reset-order");
+
+        yield* eventSink.write({ events: [threadEvent] });
+        yield* ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          runId,
+          nodeId,
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: {
+              id: idAllocator.derive.turnItemFromProviderItem({
+                driver: CODEX_DRIVER,
+                nativeItemId: `terminal-failure:${providerTurnId}`,
+              }),
+              threadId: threadEvent.threadId,
+              runId,
+              nodeId,
+              providerThreadId,
+              providerTurnId,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 102,
+              status: "failed",
+              title: "Usage limit reached",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "error",
+              failure: makeProviderFailure({
+                message: "Rate limit reached.",
+                code: "usageLimitExceeded",
+                class: "usage_limit",
+                resetAt,
+              }),
+            },
+          },
+        });
+        yield* ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          runId,
+          nodeId,
+          event: {
+            type: "turn.terminal",
+            driver: CODEX_DRIVER,
+            providerThreadId,
+            providerTurnId,
+            runOrdinal: 1,
+            failureItemOrdinal: 102,
+            status: "failed",
+            failure: makeProviderFailure({
+              message: "Rate limit reached.",
+              code: "usageLimitExceeded",
+              class: "usage_limit",
+              resetAt: null,
+            }),
+            threadDisposition: "reusable",
+          },
+        });
+
+        const projection = yield* projectionStore.getThreadProjection(threadEvent.threadId);
+        const errorItem = projection.visibleTurnItems.find(
+          (candidate) => candidate.item.type === "error",
+        )?.item;
+        assert.equal(errorItem?.type, "error");
+        if (errorItem?.type !== "error") return;
+        assert.equal(errorItem.failure.class, "usage_limit");
+        assert.equal(errorItem.failure.resetAt, resetAt);
+      }),
+  );
+
   it.effect("stores tool image bytes only where a tool-output-image asset serves them", () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;

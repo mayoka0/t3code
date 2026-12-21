@@ -712,25 +712,44 @@ export const layer: Layer.Layer<
               const failure = (yield* agentScope.oomKilled(input.threadId))
                 ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
                 : input.event.failure;
+              const failureItem = makeProviderFailureTurnItem({
+                driver: input.event.driver,
+                threadId: input.threadId,
+                runId: input.runId ?? null,
+                nodeId: input.nodeId ?? null,
+                providerThreadId: input.event.providerThreadId,
+                providerTurnId: input.event.providerTurnId,
+                itemOrdinal: input.event.failureItemOrdinal,
+                failure,
+                ...(input.event.retry === undefined ? {} : { retry: input.event.retry }),
+                ...(input.event.retryStartedAt === undefined
+                  ? {}
+                  : { retryStartedAt: input.event.retryStartedAt }),
+                occurredAt,
+              });
+              // A late reset patch may commit via the session manager before the subscriber drains turn.terminal.
+              let payload = failureItem;
+              if (failure.class === "usage_limit" && failure.resetAt == null) {
+                const existing = yield* projections.getTurnItem({
+                  threadId: input.threadId,
+                  itemId: failureItem.id,
+                });
+                if (
+                  existing?.type === "error" &&
+                  existing.failure.class === "usage_limit" &&
+                  existing.failure.resetAt != null
+                ) {
+                  payload = {
+                    ...failureItem,
+                    failure: { ...failure, resetAt: existing.failure.resetAt },
+                  };
+                }
+              }
               return [
                 ...dismissed,
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
-                  payload: makeProviderFailureTurnItem({
-                    driver: input.event.driver,
-                    threadId: input.threadId,
-                    runId: input.runId ?? null,
-                    nodeId: input.nodeId ?? null,
-                    providerThreadId: input.event.providerThreadId,
-                    providerTurnId: input.event.providerTurnId,
-                    itemOrdinal: input.event.failureItemOrdinal,
-                    failure,
-                    ...(input.event.retry === undefined ? {} : { retry: input.event.retry }),
-                    ...(input.event.retryStartedAt === undefined
-                      ? {}
-                      : { retryStartedAt: input.event.retryStartedAt }),
-                    occurredAt,
-                  }),
+                  payload,
                 }),
               ];
           }

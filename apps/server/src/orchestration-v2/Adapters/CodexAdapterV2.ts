@@ -5686,6 +5686,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               providerTurnId: current.providerTurnId,
               itemOrdinal: current.failureItemOrdinal,
               failure: current.failure,
+              ...(current.retry === undefined ? {} : { retry: current.retry }),
+              ...(current.retryStartedAt === undefined
+                ? {}
+                : { retryStartedAt: current.retryStartedAt }),
               occurredAt: yield* DateTime.now,
             });
             yield* Ref.update(limitedTurnItems, (items) =>
