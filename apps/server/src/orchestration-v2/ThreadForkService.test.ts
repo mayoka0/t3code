@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  CommandId,
   ContextTransferId,
   MessageId,
   type ModelSelection,
@@ -227,6 +228,63 @@ it.effect("preserves pull request context without inheriting any watches", () =>
     assert.deepEqual(sourceProjection.thread.pullRequests, watchedLinks);
     assert.deepEqual(sourceProjection.thread.pullRequests[0]?.watch, watch);
     assert.deepEqual(sourceProjection.thread.pullRequests[1]?.watch, watch);
+  }),
+);
+
+it.effect("clears source thread pin, order, recovery, title, and rollback state on fork", () =>
+  Effect.gen(function* () {
+    const sourceRun = makeSourceRun("completed");
+    const limitRecovery = {
+      requestId: CommandId.make("command:limit-recovery"),
+      runId: sourceRunId,
+      resetAt: DateTime.formatIso(snoozedUntil),
+      autoResume: true,
+      snooze: true,
+    };
+    const titleRegeneration = {
+      requestId: CommandId.make("command:title-regen"),
+      startedAt: snoozedAt,
+    };
+    const rollbackRequestId = CommandId.make("command:rollback");
+    const rollbackFailure = {
+      requestId: rollbackRequestId,
+      message: "Rollback failed",
+    };
+    const sourceThread: OrchestrationV2AppThread = {
+      ...makeSourceThread(),
+      unsettledAt: snoozedAt,
+      lastSnoozeWakeAt: snoozedAt,
+      limitRecovery,
+      pinnedAt: snoozedAt,
+      pinOrderKey: "m0",
+      activeOrderKey: "k0",
+      titleRegeneration,
+      rollbackRequestId,
+      rollbackFailure,
+    };
+    const sourceProjection = {
+      ...makeSourceProjection(sourceRun),
+      thread: sourceThread,
+    };
+
+    const result = yield* planFork(sourceRun, sourceProjection);
+
+    assert.isNull(result.targetThread.unsettledAt);
+    assert.isNull(result.targetThread.lastSnoozeWakeAt);
+    assert.isNull(result.targetThread.limitRecovery);
+    assert.isNull(result.targetThread.pinnedAt);
+    assert.isNull(result.targetThread.pinOrderKey);
+    assert.isNull(result.targetThread.activeOrderKey);
+    assert.isNull(result.targetThread.titleRegeneration);
+    assert.isUndefined(result.targetThread.rollbackRequestId);
+    assert.isNull(result.targetThread.rollbackFailure);
+    assert.deepEqual(sourceProjection.thread.pinnedAt, snoozedAt);
+    assert.equal(sourceProjection.thread.pinOrderKey, "m0");
+    assert.equal(sourceProjection.thread.activeOrderKey, "k0");
+    assert.deepEqual(sourceProjection.thread.limitRecovery, limitRecovery);
+    assert.deepEqual(sourceProjection.thread.titleRegeneration, titleRegeneration);
+    assert.equal(sourceProjection.thread.rollbackRequestId, rollbackRequestId);
+    assert.deepEqual(sourceProjection.thread.rollbackFailure, rollbackFailure);
   }),
 );
 
