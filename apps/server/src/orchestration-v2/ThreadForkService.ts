@@ -80,25 +80,25 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
           cause: forkableSourceRunStatusError(input.sourceRun),
         });
       }
+      const { rollbackRequestId: _rollbackRequestId, ...sourceThread } =
+        input.sourceProjection.thread;
       const targetThread: OrchestrationV2AppThread = {
-        ...input.sourceProjection.thread,
+        ...sourceThread,
         // PR context follows the conversation; watching remains the source thread's responsibility.
-        pullRequests: input.sourceProjection.thread.pullRequests?.map(
-          ({ watch: _watch, ...link }) => link,
-        ),
+        pullRequests: sourceThread.pullRequests?.map(({ watch: _watch, ...link }) => link),
         createdBy: input.createdBy,
         creationSource: input.creationSource,
         id: input.targetThreadId,
-        title: input.title ?? `${input.sourceProjection.thread.title} fork`,
+        title: input.title ?? `${sourceThread.title} fork`,
         activeProviderThreadId: null,
         lineage: {
-          parentThreadId: input.sourceProjection.thread.id,
+          parentThreadId: sourceThread.id,
           relationshipToParent: "fork",
-          rootThreadId: input.sourceProjection.thread.lineage.rootThreadId,
+          rootThreadId: sourceThread.lineage.rootThreadId,
         },
         forkedFrom: {
           type: "run",
-          threadId: input.sourceProjection.thread.id,
+          threadId: sourceThread.id,
           runId: input.sourceRun.id,
         },
         createdAt: input.createdAt,
@@ -106,13 +106,21 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         archivedAt: null,
         settledOverride: null,
         settledAt: null,
+        unsettledAt: null,
         snoozedUntil: null,
         snoozedAt: null,
+        lastSnoozeWakeAt: null,
+        limitRecovery: null,
+        pinnedAt: null,
+        pinOrderKey: null,
+        activeOrderKey: null,
         // A guest link belongs to the thread it was made for.
         guestShare: null,
         lastVisitedAt: null,
         // A fork is a new thread; it does not inherit how often the source was opened.
         opens: null,
+        titleRegeneration: null,
+        rollbackFailure: null,
         deletedAt: null,
       };
       const transfer: OrchestrationV2ContextTransfer = {
