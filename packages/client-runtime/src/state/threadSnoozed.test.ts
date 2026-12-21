@@ -230,8 +230,28 @@ describe("hasQueuedTurnStart", () => {
         updatedAt: NOW,
       },
     });
+    const failedRuntime = makeQueuedTurnShell({
+      latestUserMessageAt: messageAt,
+      runtime: { status: "failed", lastError: "usage limit", updatedAt: NOW },
+    });
+    const errorRuntime = makeQueuedTurnShell({
+      latestUserMessageAt: messageAt,
+      runtime: { status: "error", lastError: "failed", updatedAt: NOW },
+    });
     expect(hasQueuedTurnStart(adopted, { now: NOW })).toBe(false);
     expect(hasQueuedTurnStart(failed, { now: NOW })).toBe(false);
+    expect(hasQueuedTurnStart(failedRuntime, { now: NOW })).toBe(false);
+    expect(hasQueuedTurnStart(errorRuntime, { now: NOW })).toBe(false);
+    expect(
+      canSnooze(
+        {
+          hasPendingApprovals: false,
+          hasPendingUserInput: false,
+          ...failedRuntime,
+        },
+        { now: NOW },
+      ),
+    ).toBe(true);
   });
 });
 
