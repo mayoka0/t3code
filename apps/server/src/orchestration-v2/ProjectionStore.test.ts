@@ -4958,6 +4958,153 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect(
+    "prefers actionable blocking runtime requests over lower-priority pending requests",
+    () =>
+      Effect.gen(function* () {
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const suffix = "shell-pending-priority";
+        const threadId = yield* addRolledBackRecoveryCandidate(suffix);
+        const runId = RunId.make(`run:${suffix}:rolled-back`);
+        const nodeId = NodeId.make(`node:${suffix}:rolled-back`);
+        const now = yield* DateTime.now;
+        const sessionId = ProviderSessionId.make(`session:${suffix}`);
+
+        yield* sql`
+          UPDATE orchestration_v2_projection_runs
+          SET status = 'running', payload_json = json_set(payload_json, '$.status', 'running')
+          WHERE run_id = ${runId}
+        `;
+
+        const addRequest = (
+          id: string,
+          kind: "command" | "file-change" | "user_input" | "auth_refresh" | "dynamic_tool_call",
+          offsetSeconds: number,
+          responseCapability:
+            | { readonly type: "live"; readonly providerSessionId: ProviderSessionId }
+            | { readonly type: "message" },
+        ) =>
+          projectionStore.apply({
+            id: EventId.make(`event:${suffix}:${id}`),
+            type: "runtime-request.updated",
+            threadId,
+            runId,
+            nodeId,
+            driver,
+            occurredAt: now,
+            payload: {
+              id: RuntimeRequestId.make(id),
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind,
+              status: "pending",
+              responseCapability,
+              createdAt: DateTime.add(now, { seconds: offsetSeconds }),
+              resolvedAt: null,
+            },
+          });
+
+        const expectSelected = (expectedId: string, expectedBlocking: boolean) =>
+          Effect.gen(function* () {
+            yield* assertShellIndexCoversShells();
+            const sqlShell = (yield* projectionStore.getShellSnapshot()).threads.find(
+              (row) => row.id === threadId,
+            );
+            const memoryShell = ProjectionStore.threadShellFromProjection(
+              yield* projectionStore.getThreadProjection(threadId),
+            );
+            assert.deepEqual(
+              [sqlShell?.pendingRuntimeRequest?.id, memoryShell.pendingRuntimeRequest?.id],
+              [expectedId, expectedId],
+            );
+            assert.deepEqual(
+              [
+                sqlShell?.pendingRuntimeRequest?.blocking,
+                memoryShell.pendingRuntimeRequest?.blocking,
+              ],
+              [expectedBlocking, expectedBlocking],
+            );
+          });
+
+        // Waiting secret card beats newer auth_refresh and dynamic_tool_call.
+        yield* projectionStore.apply({
+          id: EventId.make(`event:${suffix}:secret`),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          nodeId,
+          driver,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`secret:${suffix}`),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "waiting",
+            title: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "secret_request",
+            label: "API key",
+            reason: "Needed for deploy",
+            secretStatus: "pending",
+          },
+        });
+        yield* addRequest("req:auth", "auth_refresh", 1, {
+          type: "live",
+          providerSessionId: sessionId,
+        });
+        yield* expectSelected(`secret:${suffix}`, true);
+
+        yield* addRequest("req:dynamic", "dynamic_tool_call", 2, {
+          type: "live",
+          providerSessionId: sessionId,
+        });
+        yield* expectSelected(`secret:${suffix}`, true);
+
+        // Non-blocking message question keeps waiting secret card visible.
+        yield* addRequest("req:msg-q", "user_input", 3, { type: "message" });
+        yield* expectSelected(`secret:${suffix}`, true);
+
+        // Older blocking user_input beats newer message question, auth_refresh, dynamic_tool_call.
+        yield* addRequest("req:live-q", "user_input", 0, {
+          type: "live",
+          providerSessionId: sessionId,
+        });
+        yield* expectSelected("req:live-q", true);
+
+        // Older blocking approval beats newer blocking user_input, message question, secret card,
+        // auth_refresh, and dynamic_tool_call.
+        yield* addRequest("req:cmd-a", "command", -2, {
+          type: "live",
+          providerSessionId: sessionId,
+        });
+        yield* expectSelected("req:cmd-a", true);
+
+        // Same priority and timestamp breaks ties by descending id to match SQL ordering.
+        yield* addRequest("req:cmd-b", "command", -2, {
+          type: "live",
+          providerSessionId: sessionId,
+        });
+        yield* expectSelected("req:cmd-b", true);
+
+        // Same priority prefers newer timestamp over higher id.
+        yield* addRequest("req:cmd-0", "file-change", -1, {
+          type: "live",
+          providerSessionId: sessionId,
+        });
+        yield* expectSelected("req:cmd-0", true);
+      }),
+  );
+
   it.effect("counts imported runless history inherited by fork shells", () =>
     Effect.gen(function* () {
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
