@@ -6883,6 +6883,9 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "queued-resume",
     "rearm",
     "snooze-race",
+    "archive-race",
+    "settle-race",
+    "pending-request-race",
     "archive",
     "replacement",
     "manual-snooze",
@@ -7239,17 +7242,92 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       );
       if (autoResume && scenario !== "cancel-resume-keep-snooze") assert.isNotNull(resume);
       else assert.isNull(resume);
-      if (scenario === "snooze-race") {
-        const wakeAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 }));
-        yield* orchestrator.dispatch({
-          type: "thread.snooze",
-          commandId: CommandId.make("recovery:raced-snooze"),
-          threadId,
-          snoozedUntil: wakeAt,
-        });
+      if (
+        scenario === "snooze-race" ||
+        scenario === "archive-race" ||
+        scenario === "settle-race" ||
+        scenario === "pending-request-race"
+      ) {
+        const requestId = RuntimeRequestId.make(`recovery:pending:${scenario}`);
+        const requestNodeId = run.rootNodeId!;
+        const requestAt = yield* DateTime.now;
+        const pendingRequest = {
+          id: requestId,
+          nodeId: requestNodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input" as const,
+          status: "pending" as const,
+          responseCapability: { type: "message" as const },
+          createdAt: requestAt,
+          resolvedAt: null,
+        };
+        if (scenario === "snooze-race") {
+          const wakeAt = DateTime.formatIso(DateTime.add(requestAt, { minutes: 1 }));
+          yield* orchestrator.dispatch({
+            type: "thread.snooze",
+            commandId: CommandId.make("recovery:raced-snooze"),
+            threadId,
+            snoozedUntil: wakeAt,
+          });
+        } else if (scenario === "archive-race") {
+          yield* orchestrator.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("recovery:raced-archive"),
+            threadId,
+          });
+        } else if (scenario === "settle-race") {
+          yield* orchestrator.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("recovery:raced-settle"),
+            threadId,
+          });
+        } else {
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make("recovery:raced-request-pending"),
+                type: "runtime-request.updated",
+                threadId,
+                nodeId: requestNodeId,
+                occurredAt: requestAt,
+                payload: pendingRequest,
+              },
+            ],
+          });
+        }
         yield* orchestrator.dispatch(resume!);
         assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
-        yield* TestClock.adjust("1 minute");
+        if (scenario === "snooze-race") {
+          yield* TestClock.adjust("1 minute");
+        } else if (scenario === "archive-race") {
+          yield* orchestrator.dispatch({
+            type: "thread.unarchive",
+            commandId: CommandId.make("recovery:raced-unarchive"),
+            threadId,
+          });
+        } else if (scenario === "settle-race") {
+          yield* orchestrator.dispatch({
+            type: "thread.unsettle",
+            commandId: CommandId.make("recovery:raced-unsettle"),
+            threadId,
+            reason: "user",
+          });
+        } else {
+          const resolvedAt = yield* DateTime.now;
+          yield* events.write({
+            events: [
+              {
+                id: EventId.make("recovery:raced-request-resolved"),
+                type: "runtime-request.updated",
+                threadId,
+                nodeId: requestNodeId,
+                occurredAt: resolvedAt,
+                payload: { ...pendingRequest, status: "resolved", resolvedAt },
+              },
+            ],
+          });
+        }
         const current = (yield* orchestrator.getShellSnapshot()).threads.find(
           (thread) => thread.id === threadId,
         )!;
