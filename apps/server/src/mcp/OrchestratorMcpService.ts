@@ -2974,18 +2974,31 @@ const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(threadManagementFailure));
       const status = result.run === null ? "idle" : runOutcome(result.run);
-      const taskId = result.run?.delegatedTaskId;
+      const taskId =
+        result.run?.delegatedTaskId ??
+        (parent !== undefined &&
+        target.thread.lineage.parentThreadId === parent.thread.id &&
+        target.thread.lineage.relationshipToParent === "subagent" &&
+        target.thread.forkedFrom?.type === "node"
+          ? target.thread.forkedFrom.nodeId
+          : undefined);
       const ownedTask =
         result.timedOut &&
         status !== "waiting" &&
-        parent?.subagents.some(
+        !(result.run?.status === "queued" && result.run.queueHeld === true) &&
+        parent !== undefined &&
+        taskId !== undefined &&
+        (yield* threadManagement
+          .getThreadRecords(parent.thread.id, ["subagents"], { subagentIds: [taskId] })
+          .pipe(Effect.mapError(threadManagementFailure))).subagents.some(
           (task) =>
             task.id === taskId &&
             task.origin === "app_owned" &&
             task.threadId === parent.thread.id &&
             task.childThreadId === input.threadId &&
+            task.result === null &&
             task.completionDelivery?.state !== "disposed",
-        ) === true;
+        );
       // A child waiting on a question or approval needs an answer, not a wake.
       const childRequests = ownedTask
         ? (yield* threadManagement
