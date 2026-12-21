@@ -310,6 +310,11 @@ describe("OrchestratorMcpService", () => {
       const taskId = NodeId.make("node:mcp-next-task");
       let finished = false;
       let pendingRequest = false;
+      let runHasDelegatedTaskId = false;
+      let queueHeld = false;
+      let disposed = false;
+      let disposeDuringWait = false;
+      let taskResult: string | null = null;
       const parentProjection = () =>
         ({
           thread: { id: parentThreadId },
@@ -324,20 +329,34 @@ describe("OrchestratorMcpService", () => {
               driver: "codex",
               model: "gpt-5.6-terra",
               status: finished ? "completed" : "running",
-              result: finished ? "done" : null,
-              completionDelivery: { state: "pending" },
+              result: finished ? "done" : taskResult,
+              completionDelivery: { state: disposed ? "disposed" : "pending" },
             },
           ],
         }) as unknown as OrchestrationV2ThreadProjection;
       const childRun = () => ({
         id: RunId.make("run:mcp-next-child"),
         ordinal: 1,
-        status: finished ? ("completed" as const) : ("running" as const),
-        delegatedTaskId: taskId,
+        status: finished
+          ? ("completed" as const)
+          : queueHeld
+            ? ("queued" as const)
+            : ("running" as const),
+        ...(queueHeld ? { queueHeld: true } : {}),
+        ...(runHasDelegatedTaskId ? { delegatedTaskId: taskId } : {}),
       });
       const childProjection = () =>
         ({
-          thread: { id: childThreadId, title: "Child task" },
+          thread: {
+            id: childThreadId,
+            title: "Child task",
+            lineage: {
+              parentThreadId,
+              relationshipToParent: "subagent",
+              rootThreadId: parentThreadId,
+            },
+            forkedFrom: { type: "node", nodeId: taskId },
+          },
           runs: [childRun()],
           contextTransfers: [],
           messages: [],
@@ -355,10 +374,13 @@ describe("OrchestratorMcpService", () => {
           getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
           getProjectThreadRecords: () => Effect.succeed(childProjection()),
           waitForThread: () =>
-            Effect.succeed({
-              threadId: childThreadId,
-              run: childRun() as unknown as OrchestrationV2ThreadProjection["runs"][number],
-              timedOut: !finished,
+            Effect.sync(() => {
+              if (disposeDuringWait) disposed = true;
+              return {
+                threadId: childThreadId,
+                run: childRun() as unknown as OrchestrationV2ThreadProjection["runs"][number],
+                timedOut: !finished,
+              };
             }),
           dispatch: () => Effect.succeed({} as never),
         }),
@@ -390,9 +412,43 @@ describe("OrchestratorMcpService", () => {
         const running = yield* service.taskStatus(scope, taskId);
         assert.equal(running.status, "running");
         assert.equal(running.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
-        const waiting = yield* service.waitForThread(scope, { threadId: childThreadId });
-        assert.isTrue(waiting.timedOut);
-        assert.equal(waiting.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
+        // Initial delegated runs link through forkedFrom and omit delegatedTaskId.
+        const waitingInitial = yield* service.waitForThread(scope, { threadId: childThreadId });
+        assert.isTrue(waitingInitial.timedOut);
+        assert.equal(waitingInitial.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
+
+        // Follow-up runs carry delegatedTaskId explicitly.
+        runHasDelegatedTaskId = true;
+        const waitingFollowup = yield* service.waitForThread(scope, { threadId: childThreadId });
+        assert.isTrue(waitingFollowup.timedOut);
+        assert.equal(waitingFollowup.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
+
+        // Held queued runs stay paused until resumed and do not wake on their own.
+        queueHeld = true;
+        const held = yield* service.waitForThread(scope, { threadId: childThreadId });
+        assert.isTrue(held.timedOut);
+        assert.notProperty(held, "next");
+        queueHeld = false;
+
+        // A task cancelled while waiting will not wake the parent.
+        disposeDuringWait = true;
+        const disposedWhileWaiting = yield* service.waitForThread(scope, {
+          threadId: childThreadId,
+        });
+        assert.isTrue(disposedWhileWaiting.timedOut);
+        assert.notProperty(disposedWhileWaiting, "next");
+        disposeDuringWait = false;
+        disposed = false;
+
+        // Once the initial task already finalized, a later non-task run does not wake it again.
+        runHasDelegatedTaskId = false;
+        taskResult = "done";
+        const afterInitialFinished = yield* service.waitForThread(scope, {
+          threadId: childThreadId,
+        });
+        assert.isTrue(afterInitialFinished.timedOut);
+        assert.notProperty(afterInitialFinished, "next");
+        taskResult = null;
 
         // A child waiting on a question or approval needs an answer, not a wake.
         pendingRequest = true;
