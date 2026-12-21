@@ -38,6 +38,7 @@ const stopEarlierBackgroundWork = ({
   wakeAfterStop = false,
   failedStart = false,
   stopWithQueue,
+  cancelledQueuedRun,
   olderStart = false,
   backgroundWorkAfterStop,
   stalledRun,
@@ -47,6 +48,7 @@ const stopEarlierBackgroundWork = ({
   readonly failedStart?: boolean;
   readonly backgroundWorkAfterStop?: "running" | "unknown";
   readonly stopWithQueue?: "thread.stop" | "run.interrupt";
+  readonly cancelledQueuedRun?: "thread.stop" | "run.interrupt";
   readonly olderStart?: boolean;
   readonly workflowMember?: boolean;
   readonly stalledRun?: "missing-session-terminal" | "returned-interrupt" | "superseded-attempt";
@@ -935,8 +937,87 @@ const stopEarlierBackgroundWork = ({
           });
         }
 
+        if (cancelledQueuedRun !== undefined) {
+          const cancelledProviderThreadId = ProviderThreadId.make(
+            "provider-thread:cancelled-queued",
+          );
+          const cancelledRun = settledRun({
+            ordinal: 5,
+            providerThreadId: cancelledProviderThreadId,
+          });
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("provider-thread:cancelled-queued"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...codexProviderThread,
+                  id: cancelledProviderThreadId,
+                  firstRunOrdinal: 5,
+                  lastRunOrdinal: 5,
+                },
+              },
+              ...cancelledRun.events.flatMap((event): Array<OrchestrationV2DomainEvent> => {
+                switch (event.type) {
+                  case "provider-turn.updated":
+                    return [];
+                  case "run.created":
+                    return [
+                      {
+                        ...event,
+                        payload: {
+                          ...event.payload,
+                          status: "queued",
+                          startedAt: null,
+                          completedAt: null,
+                          queuePosition: 1,
+                        },
+                      },
+                    ];
+                  case "node.updated":
+                    return [
+                      {
+                        ...event,
+                        payload: {
+                          ...event.payload,
+                          status: "pending",
+                          providerTurnId: null,
+                          startedAt: null,
+                          completedAt: null,
+                        },
+                      },
+                    ];
+                  case "run-attempt.created":
+                    return [
+                      {
+                        ...event,
+                        payload: {
+                          ...event.payload,
+                          status: "pending",
+                          providerTurnId: null,
+                          startedAt: null,
+                          completedAt: null,
+                        },
+                      },
+                    ];
+                  default:
+                    return [event];
+                }
+              }),
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "queued-run.cancel",
+            commandId: CommandId.make("cancel-queued-follow-up"),
+            threadId,
+            runId: cancelledRun.runId,
+          });
+        }
+
         yield* orchestrator.dispatch(
-          stopWithQueue === "thread.stop"
+          stopWithQueue === "thread.stop" || cancelledQueuedRun === "thread.stop"
             ? {
                 type: "thread.stop",
                 commandId: CommandId.make("stop-background-work"),
@@ -1061,4 +1142,9 @@ it.effect.each(["missing-session-terminal", "returned-interrupt", "superseded-at
 
 it.effect("Stop holds a provider wake that queues before the stopped turn ends", () =>
   stopEarlierBackgroundWork({ wakeAfterStop: true }),
+);
+
+it.effect.each(["thread.stop", "run.interrupt"] as const)(
+  "%s stops background work when a later queued run on another provider thread was cancelled before starting",
+  (stopType) => stopEarlierBackgroundWork({ cancelledQueuedRun: stopType }),
 );
