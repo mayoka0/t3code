@@ -320,6 +320,92 @@ it("waits for nested work and retains the report across monitor acknowledgements
   assert.equal(progress.resultRun?.id, report.id);
 });
 
+it("scopes progress and nested child waits to a follow-up delegated task", () => {
+  const { projection, run } = taskFixture();
+  const providerThreadId = ProviderThreadId.make("provider-thread:followup");
+  const followupTaskId = NodeId.make("node:followup-task");
+  const laterTaskId = NodeId.make("node:later-task");
+  const initialRun = { ...run, providerThreadId };
+  const followupRun: OrchestrationV2Run = {
+    ...initialRun,
+    id: RunId.make("run:followup-1"),
+    ordinal: 2,
+    delegatedTaskId: followupTaskId,
+    completedAt: DateTime.makeUnsafe("2026-07-24T10:10:00.000Z"),
+  };
+  const continuationRun: OrchestrationV2Run = {
+    ...followupRun,
+    id: RunId.make("run:followup-2"),
+    ordinal: 3,
+    completedAt: DateTime.makeUnsafe("2026-07-24T10:15:00.000Z"),
+  };
+  const laterRun: OrchestrationV2Run = {
+    ...initialRun,
+    id: RunId.make("run:later"),
+    ordinal: 4,
+    status: "running",
+    completedAt: null,
+    delegatedTaskId: laterTaskId,
+  };
+  const taskProgress = (
+    overrides: Partial<
+      Pick<Parameters<typeof delegatedTaskProgress>[0], "runs" | "subagents" | "providerThreads">
+    >,
+    taskId: NodeId = followupTaskId,
+  ) =>
+    delegatedTaskProgress(
+      {
+        ...projection,
+        runs: overrides.runs ?? [initialRun, followupRun],
+        subagents: overrides.subagents ?? [],
+        providerThreads: overrides.providerThreads ?? [],
+      },
+      taskId,
+    );
+
+  assert.equal(
+    taskProgress({
+      subagents: [{ runId: followupRun.id, status: "running" }],
+    }).state,
+    "waiting_for_children",
+  );
+  assert.equal(
+    taskProgress({
+      subagents: [
+        {
+          runId: followupRun.id,
+          status: "completed",
+          completionDelivery: { state: "pending", observedByRunId: null },
+        },
+      ],
+    }).state,
+    "waiting_for_children",
+  );
+  assert.equal(
+    taskProgress({
+      providerThreads: [
+        {
+          id: providerThreadId,
+          pendingBackgroundTasks: [{ taskId: "bg-followup", kind: "command" }],
+        },
+      ],
+    }).state,
+    "waiting_for_children",
+  );
+  const isolated = taskProgress({
+    runs: [initialRun, followupRun, continuationRun, laterRun],
+    subagents: [{ runId: laterRun.id, status: "running" }],
+    providerThreads: [
+      {
+        id: providerThreadId,
+        pendingBackgroundTasks: [{ taskId: "bg-later", kind: "command" }],
+      },
+    ],
+  });
+  assert.equal(isolated.state, "result_available");
+  assert.equal(isolated.resultRun?.id, continuationRun.id);
+});
+
 it("exposes the provider failure rather than a progress message from the failed run", () => {
   const { projection, run } = taskFixture();
   const failedRun = { ...run, status: "failed" as const };
