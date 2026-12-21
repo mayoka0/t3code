@@ -5085,23 +5085,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const failure = latestRootProviderFailure(run, projection.turnItems);
       const recovery = projection.thread.limitRecovery;
       const now = yield* DateTime.now;
-      if (
-        run?.id !== command.usageLimitContinuationOfRunId ||
-        failure?.class !== "usage_limit" ||
-        threadShellFromProjection(projection).lastErrorClass !== "usage_limit" ||
-        !recovery?.autoResume ||
-        recovery.requestId !== command.usageLimitRecoveryRequestId ||
-        recovery.runId !== run.id ||
-        recovery.resetAt !== failure.resetAt ||
-        Date.parse(recovery.resetAt) > DateTime.toEpochMillis(now) ||
-        projection.thread.archivedAt !== null ||
-        projection.thread.deletedAt !== null ||
-        projection.thread.settledOverride === "settled" ||
-        projection.thread.providerInstanceId !== run.providerInstanceId ||
-        projection.runtimeRequests.some((request) => request.status === "pending") ||
-        (projection.thread.snoozedUntil != null &&
-          DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
-      ) {
+      const nowMs = DateTime.toEpochMillis(now);
+      const recoveryMatchesRun =
+        recovery?.autoResume === true &&
+        recovery.requestId === command.usageLimitRecoveryRequestId &&
+        recovery.runId === command.usageLimitContinuationOfRunId &&
+        run?.id === command.usageLimitContinuationOfRunId &&
+        failure?.class === "usage_limit" &&
+        recovery.resetAt === failure.resetAt &&
+        projection.thread.deletedAt === null &&
+        projection.thread.providerInstanceId === run.providerInstanceId;
+      const temporarilyBlocked =
+        recoveryMatchesRun &&
+        (Date.parse(recovery.resetAt) > nowMs ||
+          threadShellFromProjection(projection).lastErrorClass !== "usage_limit" ||
+          projection.thread.archivedAt !== null ||
+          projection.thread.settledOverride === "settled" ||
+          projection.runtimeRequests.some((request) => request.status === "pending") ||
+          (projection.thread.snoozedUntil != null &&
+            DateTime.toEpochMillis(projection.thread.snoozedUntil) > nowMs));
+      if (!recoveryMatchesRun || temporarilyBlocked) {
         yield* emit(
           events,
           command,
@@ -5111,11 +5114,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           occurredAt: now,
           payload: {
             ...projection.thread,
-            ...(recovery?.autoResume &&
-            recovery.requestId === command.usageLimitRecoveryRequestId &&
-            recovery.runId === command.usageLimitContinuationOfRunId &&
-            projection.thread.snoozedUntil != null &&
-            DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now)
+            ...(recovery != null && temporarilyBlocked
               ? { limitRecovery: { ...recovery, requestId: command.commandId } }
               : {}),
           },
