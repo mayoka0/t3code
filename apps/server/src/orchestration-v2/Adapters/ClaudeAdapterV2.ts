@@ -8073,10 +8073,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const limitType = rateLimitInfo.rateLimitType ?? "unknown";
             if (blocked) {
               context.rejectedRateLimitTypes.add(limitType);
-              context.rateLimitResetTimes.set(
-                limitType,
-                claudeUsageLimitResetAt(rateLimitInfo.resetsAt),
-              );
+              const resetAt = claudeUsageLimitResetAt(rateLimitInfo.resetsAt);
+              if (resetAt !== null || !context.rateLimitResetTimes.has(limitType)) {
+                context.rateLimitResetTimes.set(limitType, resetAt);
+              }
             } else if (
               rateLimitInfo.status === "allowed" ||
               rateLimitInfo.status === "allowed_warning" ||
@@ -9202,14 +9202,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               usageLimited && message.subtype === "success" && message.local_command === "compact"
                 ? context.compactionFailure
                 : null;
-            const resetTimes = Array.from(context.rateLimitResetTimes.values());
+            const resetTimesByType = new Map(context.rateLimitResetTimes);
             const assistantLimit = context.latestAssistantRateLimit;
-            if (
-              assistantLimit?.type != null &&
-              !context.rateLimitResetTimes.has(assistantLimit.type)
-            ) {
-              resetTimes.push(assistantLimit.resetAt);
+            if (assistantLimit?.type != null && resetTimesByType.get(assistantLimit.type) == null) {
+              resetTimesByType.set(assistantLimit.type, assistantLimit.resetAt);
             }
+            const resetTimes = Array.from(resetTimesByType.values());
             const resetAt =
               resetTimes.length > 0 && resetTimes.every((time) => time !== null)
                 ? resetTimes.reduce((latest, time) => (time! > latest ? time! : latest), "")
