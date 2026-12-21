@@ -6894,6 +6894,9 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "stop",
     "stop-before-arm",
     "stop-before-arm-mismatched-recovery",
+    "unsnooze-clears-recovery-snooze",
+    "pin-clears-recovery-snooze",
+    "settle-clears-recovery-snooze",
   ] as const)("guards a scheduled usage-limit continuation against %s", (scenario) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -7040,7 +7043,12 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         assert.isNull(current.thread.snoozedUntil);
         return;
       }
-      const snooze = scenario === "wake" || scenario === "cancel-resume-keep-snooze";
+      const snooze =
+        scenario === "wake" ||
+        scenario === "cancel-resume-keep-snooze" ||
+        scenario === "unsnooze-clears-recovery-snooze" ||
+        scenario === "pin-clears-recovery-snooze" ||
+        scenario === "settle-clears-recovery-snooze";
       const autoResume = scenario !== "wake";
       const arm = limitRecoveryCommand(shell, autoResume, DateTime.toEpochMillis(now), snooze);
       assert(arm?.type === "thread.metadata.update" && arm.limitRecovery != null);
@@ -7204,6 +7212,52 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           reason: "user",
         });
         assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.snoozedUntil);
+      }
+      if (
+        scenario === "unsnooze-clears-recovery-snooze" ||
+        scenario === "pin-clears-recovery-snooze" ||
+        scenario === "settle-clears-recovery-snooze"
+      ) {
+        if (scenario === "unsnooze-clears-recovery-snooze") {
+          yield* orchestrator.dispatch({
+            type: "thread.unsnooze",
+            commandId: CommandId.make(`recovery:${scenario}:action`),
+            threadId,
+            reason: "user",
+          });
+        } else if (scenario === "pin-clears-recovery-snooze") {
+          yield* orchestrator.dispatch({
+            type: "thread.pin",
+            commandId: CommandId.make(`recovery:${scenario}:action`),
+            threadId,
+          });
+        } else {
+          yield* orchestrator.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make(`recovery:${scenario}:action`),
+            threadId,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.unsettle",
+            commandId: CommandId.make(`recovery:${scenario}:unsettle`),
+            threadId,
+            reason: "user",
+          });
+        }
+        let current = yield* orchestrator.getThreadProjection(threadId);
+        assert.isNull(current.thread.snoozedUntil);
+        assert.isFalse(current.thread.limitRecovery!.snooze);
+        assert.isTrue(current.thread.limitRecovery!.autoResume);
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`recovery:${scenario}:patch-resume`),
+          threadId,
+          limitRecovery: { runId: run.id, resetAt, autoResume: false },
+        });
+        current = yield* orchestrator.getThreadProjection(threadId);
+        assert.isFalse(current.thread.limitRecovery!.snooze);
+        assert.isNull(current.thread.snoozedUntil);
+        return;
       }
       if (scenario === "wake") {
         yield* orchestrator.dispatch({
