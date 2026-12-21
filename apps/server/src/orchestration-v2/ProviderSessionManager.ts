@@ -262,6 +262,19 @@ function sessionScopedRuntimeRequestThreadId(
   }
 }
 
+function lateUsageLimitResetThreadId(
+  event: ProviderAdapter.ProviderAdapterV2Event,
+): ThreadId | undefined {
+  return event.type === "turn_item.updated" &&
+    event.turnItem.type === "error" &&
+    event.turnItem.status === "failed" &&
+    event.turnItem.runId !== null &&
+    event.turnItem.failure.class === "usage_limit" &&
+    event.turnItem.failure.resetAt != null
+    ? event.turnItem.threadId
+    : undefined;
+}
+
 function providerThreadRuntimeKey(
   providerThread: Parameters<
     ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]
@@ -1945,6 +1958,31 @@ export const layerWithOptions = (
                           ),
                         );
                     }).pipe(entry.requestEventPermit.withPermits(1));
+                    return;
+                  }
+                  const lateResetThreadId = lateUsageLimitResetThreadId(event);
+                  if (lateResetThreadId !== undefined) {
+                    yield* Effect.gen(function* () {
+                      const current = (yield* Ref.get(sessions)).get(
+                        sessionKey(entry.runtime.providerSessionId),
+                      );
+                      if (current?.runtime !== entry.runtime) return;
+                      yield* providerEventIngestor.ingestNormalized({
+                        providerSessionId: entry.runtime.providerSessionId,
+                        providerInstanceId: entry.runtime.instanceId,
+                        threadId: lateResetThreadId,
+                        event,
+                      });
+                    }).pipe(
+                      entry.requestEventPermit.withPermits(1),
+                      Effect.catchCause((cause) =>
+                        Effect.logWarning("orchestration-v2.driver-session.late-reset-failed", {
+                          providerSessionId: entry.runtime.providerSessionId,
+                          threadId: lateResetThreadId,
+                          cause,
+                        }),
+                      ),
+                    );
                     return;
                   }
                   yield* publishToSubscribers(entry.eventSubscribers, { type: "event", event });
